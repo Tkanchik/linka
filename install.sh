@@ -42,7 +42,7 @@ else
         echo "[ошибка] В ${SHARE_DIR} есть локальные изменения. Сохраните их перед обновлением." >&2
         exit 1
     fi
-    if [[ "$(git -C "${SHARE_DIR}" symbolic-ref --quiet --short HEAD)" != main ]]; then
+    if [[ "$(git -C "${SHARE_DIR}" symbolic-ref --quiet --short HEAD 2>/dev/null || true)" != main ]]; then
         echo "[ошибка] В ${SHARE_DIR} выбрана не ветка main. Переключитесь на main вручную." >&2
         exit 1
     fi

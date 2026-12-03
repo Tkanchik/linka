@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-readonly LINKA_VERSION="4.13.1"
+readonly LINKA_VERSION="4.13.2"
 readonly REPO_SLUG="ilyamiro/serpantinum"
 readonly WALLPAPER_REPO="https://github.com/ilyamiro/shell-wallpapers.git"
 readonly FONT_URL="https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Iosevka.zip"
@@ -226,6 +226,13 @@ flow_install() {
             hyprland|niri|sway|mango|umbriel)
                 cli_comps+=("${comp_arg,,}")
                 ;;
+            --dry-run)
+                ;;
+            *)
+                log_error "Неизвестный параметр install: $comp_arg"
+                usage
+                return 1
+                ;;
         esac
     done
     if [[ ${#cli_comps[@]} -gt 0 ]]; then
@@ -441,8 +448,18 @@ emergency_remove() {
     fi
 
     rm -rf "$CONFIG_DIR"
-    rm -f "$BIN_DIR/serpantinum" "$BIN_DIR/serpantinumd"
-    run_optional_root rm -f /usr/local/bin/serpantinum /usr/local/bin/serpantinumd || true
+    local rm_name rm_tgt
+    for rm_name in serpantinum serpantinumd serpantinum-core serpantinum-audio serpantinum-gamma; do
+        rm -f "$BIN_DIR/$rm_name"
+        if [[ -L "/usr/local/bin/$rm_name" ]]; then
+            rm_tgt="$(readlink "/usr/local/bin/$rm_name" 2>/dev/null || true)"
+            if [[ "$rm_tgt" == "$TARGET_BASE"* || "$rm_tgt" == "$GENERATIONS_BASE"* ]]; then
+                run_optional_root rm -f "/usr/local/bin/$rm_name" || true
+            fi
+        elif [[ "$rm_name" == serpantinum || "$rm_name" == serpantinumd ]]; then
+            run_optional_root rm -f "/usr/local/bin/$rm_name" || true
+        fi
+    done
 
     if [[ -f "$SDDM_MANAGED_CONF" ]]; then
         run_optional_root rm -f "$SDDM_MANAGED_CONF" || true
@@ -532,9 +549,23 @@ update_state_field() {
     return 0
 }
 
+serpantinum_has_current_layout() {
+    local base="${1:-$TARGET_BASE}"
+    [[ -L "$base/current" && ( -f "$base/current/bin/serpantinumd" || -d "$base/current/src/quickshell" ) ]]
+}
+
+serpantinum_active_tree() {
+    local base="${1:-$TARGET_BASE}"
+    if serpantinum_has_current_layout "$base"; then
+        printf '%s/current\n' "$base"
+    else
+        printf '%s\n' "$base"
+    fi
+}
+
 load_state() {
-    OLD_VERSION="$(state_get SERPANTINUM_VERSION || true)"
-    OLD_COMMIT="$(state_get SHELL_COMMIT || true)"
+    OLD_VERSION="$(get_installed_version || true)"
+    OLD_COMMIT="$(get_installed_commit || true)"
     if [[ -z "$OLD_COMMIT" ]]; then
         OLD_COMMIT="unknown"
     fi
@@ -569,11 +600,21 @@ read_version_file() {
 }
 
 get_installed_version() {
-    local ver
-    ver="$(state_get SERPANTINUM_VERSION || true)"
+    local ver=""
+
+    if serpantinum_has_current_layout "$TARGET_BASE"; then
+        ver="$(read_version_file "$TARGET_BASE/current/version.txt")"
+        if [[ -z "$ver" && -f "$STATE_DIR/version" ]]; then
+            ver="$(awk -F= '/^SERPANTINUM_VERSION=/{gsub(/["'\'' ]/,"",$2); print $2; exit}' "$STATE_DIR/version" 2>/dev/null || true)"
+        fi
+    fi
 
     if [[ -z "$ver" ]]; then
-        ver="$(read_version_file "$STATE_DIR/version")"
+        ver="$(state_get SERPANTINUM_VERSION || true)"
+    fi
+
+    if [[ -z "$ver" && -f "$STATE_DIR/version" ]]; then
+        ver="$(awk -F= '/^SERPANTINUM_VERSION=/{gsub(/["'\'' ]/,"",$2); print $2; exit}' "$STATE_DIR/version" 2>/dev/null || true)"
     fi
 
     if [[ -z "$ver" ]]; then
@@ -593,11 +634,29 @@ get_installed_version() {
 }
 
 get_installed_commit() {
-    local c
-    c="$(state_get SHELL_COMMIT || true)"
+    local c=""
+
+    if serpantinum_has_current_layout "$TARGET_BASE"; then
+        if [[ -f "$TARGET_BASE/current/.manifest.json" ]]; then
+            if command -v jq >/dev/null 2>&1; then
+                c="$(jq -r '.commit[:8] // empty' "$TARGET_BASE/current/.manifest.json" 2>/dev/null || true)"
+            fi
+            if [[ -z "$c" ]]; then
+                c="$(sed -nE 's/.*"commit"[[:space:]]*:[[:space:]]*"([0-9a-fA-F]{7,40})".*/\1/p' "$TARGET_BASE/current/.manifest.json" 2>/dev/null | head -n1 || true)"
+                c="${c:0:8}"
+            fi
+        fi
+        if [[ -z "$c" && -f "$STATE_DIR/version" ]]; then
+            c="$(awk -F= '/^SERPANTINUM_COMMIT=/{gsub(/["'\'' ]/,"",$2); print $2; exit}' "$STATE_DIR/version" 2>/dev/null || true)"
+        fi
+    fi
+
+    if [[ -z "$c" ]]; then
+        c="$(state_get SHELL_COMMIT || true)"
+    fi
 
     if [[ -z "$c" && -f "$STATE_DIR/version" ]]; then
-        c="$(awk -F= '/^SERPANTINUM_COMMIT=/{gsub(/"/,"",$2); print $2; exit}' "$STATE_DIR/version" 2>/dev/null || true)"
+        c="$(awk -F= '/^SERPANTINUM_COMMIT=/{gsub(/["'\'' ]/,"",$2); print $2; exit}' "$STATE_DIR/version" 2>/dev/null || true)"
     fi
 
     printf '%s\n' "${c:-unknown}"
@@ -676,6 +735,10 @@ is_installed() {
     fi
 
     if [[ -f "$TARGET_BASE/bin/serpantinumd" || -d "$TARGET_BASE/src/quickshell" ]]; then
+        return 0
+    fi
+
+    if serpantinum_has_current_layout "$TARGET_BASE"; then
         return 0
     fi
 
@@ -780,23 +843,35 @@ prepare_environment() {
 }
 
 write_version_file() {
-    local vf="$STATE_DIR/version" tel_id="" tel_en="" tmp
+    local vf="$STATE_DIR/version" tel_id="" tel_en="" prev_ver="" sddm_wl="" sys_rev="" tmp
 
     mkdir -p "$STATE_DIR"
 
     if [[ -f "$vf" ]]; then
         tel_id="$(awk -F= '/^TELEMETRY_ID=/{gsub(/"/,"",$2); print $2; exit}' "$vf" 2>/dev/null || true)"
         tel_en="$(awk -F= '/^ENABLE_TELEMETRY=/{gsub(/"/,"",$2); print $2; exit}' "$vf" 2>/dev/null || true)"
+        prev_ver="$(awk -F= '/^PREVIOUS_VERSION=/{gsub(/"/,"",$2); print $2; exit}' "$vf" 2>/dev/null || true)"
+        sddm_wl="$(awk -F= '/^SDDM_WAYLAND=/{gsub(/"/,"",$2); print $2; exit}' "$vf" 2>/dev/null || true)"
+        sys_rev="$(awk -F= '/^SERPANTINUM_SYSTEM_REV=/{gsub(/"/,"",$2); print $2; exit}' "$vf" 2>/dev/null || true)"
+    fi
+
+    if [[ -n "${OLD_VERSION:-}" && "$OLD_VERSION" != "$TARGET_VERSION" && "$OLD_VERSION" != "$DEFAULT_FALLBACK_VERSION" ]]; then
+        prev_ver="$OLD_VERSION"
     fi
 
     tmp="$(mktemp "$STATE_DIR/.version.XXXXXX")" || return 1
 
     {
         printf 'SERPANTINUM_VERSION="%s"\n' "$TARGET_VERSION"
+        if [[ -n "$prev_ver" ]]; then printf 'PREVIOUS_VERSION="%s"\n' "$prev_ver"; fi
         printf 'SERPANTINUM_COMMIT="%s"\n' "$TARGET_COMMIT"
         if [[ -n "$tel_id" ]]; then printf 'TELEMETRY_ID="%s"\n' "$tel_id"; fi
         if [[ -n "$tel_en" ]]; then printf 'ENABLE_TELEMETRY="%s"\n' "$tel_en"; fi
         printf 'SELECTED_COMPOSITORS="%s"\n' "$(serialize_array)"
+        printf 'OPT_SDDM="%s"\n' "$OPT_SDDM"
+        if [[ -n "$sddm_wl" ]]; then printf 'SDDM_WAYLAND="%s"\n' "$sddm_wl"; fi
+        printf 'INSTALL_FULL_WALLPAPERS="%s"\n' "$INSTALL_FULL_WALLPAPERS"
+        if [[ -n "$sys_rev" ]]; then printf 'SERPANTINUM_SYSTEM_REV="%s"\n' "$sys_rev"; fi
     } > "$tmp"
 
     chmod 600 "$tmp" 2>/dev/null || true
@@ -807,12 +882,18 @@ write_version_file() {
 detect_distro_backend() {
     local osr="${LINKA_OS_RELEASE:-/etc/os-release}" id="" like=""
 
+    if [[ ! -r "$osr" && -z "${LINKA_OS_RELEASE:-}" && -r /usr/lib/os-release ]]; then
+        osr="/usr/lib/os-release"
+    fi
+
     if [[ ! -r "$osr" ]]; then
         return 0
     fi
 
     id="$( (. "$osr" >/dev/null 2>&1; printf '%s' "${ID:-}") || true)"
     like="$( (. "$osr" >/dev/null 2>&1; printf '%s' "${ID_LIKE:-}") || true)"
+    id="${id,,}"
+    like="${like,,}"
 
     case "$id" in
         fedora|gentoo)
@@ -919,13 +1000,13 @@ init_package_lists() {
             sys-apps/lm-sensors sys-devel/bc media-video/pipewire media-video/wireplumber
             media-libs/libpulse dev-lang/python media-gfx/imagemagick net-misc/wget
             sys-apps/file sys-process/psmisc media-video/ffmpeg app-misc/fastfetch
-            app-arch/unzip dev-python/websockets dev-qt/qtwebsockets dev-qt/qtmultimedia
-            dev-qt/qt5compat gui-apps/grim media-sound/playerctl
+            app-arch/unzip dev-python/websockets dev-qt/qtwebsockets:6 dev-qt/qtmultimedia:6
+            dev-qt/qt5compat:6 gui-apps/grim media-sound/playerctl
             sys-apps/xdg-desktop-portal-gtk x11-misc/xdg-user-dirs x11-misc/xdg-utils gui-apps/xwayland-satellite
             gui-apps/slurp x11-misc/wmctrl
-            media-sound/easyeffects gnome-base/nautilus dev-qt/qtwayland
+            media-sound/easyeffects gnome-base/nautilus dev-qt/qtwayland:6
             gui-apps/qt6ct x11-themes/adwaita-icon-theme
-            dev-qt/qtdeclarative dev-qt/qtsvg dev-qt/qtshadertools
+            dev-qt/qtdeclarative:6 dev-qt/qtsvg:6 dev-qt/qtshadertools:6
             gui-apps/wf-recorder x11-themes/adw-gtk3 media-video/gpu-screen-recorder
             x11-terms/kitty media-sound/cava gui-apps/quickshell
             media-fonts/jetbrains-mono media-fonts/fontawesome
@@ -933,9 +1014,9 @@ init_package_lists() {
             gui-apps/satty
             sys-power/power-profiles-daemon
         )
-        SDDM_PKGS=(gui-apps/sddm gui-apps/sddm-gentoo-config dev-qt/qtdeclarative dev-qt/qtsvg)
+        SDDM_PKGS=(gui-apps/sddm gui-apps/sddm-gentoo-config dev-qt/qtdeclarative:6 dev-qt/qtsvg:6)
         OPTIONAL_PKGS=(gui-apps/wl-gammarelay-rs)
-        CORE_PKGS=(gui-apps/quickshell dev-qt/qtdeclarative dev-qt/qtmultimedia media-video/pipewire media-video/wireplumber)
+        CORE_PKGS=(gui-apps/quickshell dev-qt/qtdeclarative:6 dev-qt/qtmultimedia:6 media-video/pipewire media-video/wireplumber)
         BOOTSTRAP_TOOLS=(jq curl git unzip fc-list)
         BOOTSTRAP_PKGS=(app-misc/jq net-misc/curl dev-vcs/git app-arch/unzip media-libs/fontconfig)
     fi
@@ -973,7 +1054,7 @@ pkg_installed() {
     fi
 
     if [[ "$DISTRO" == 'debian' ]]; then
-        if dpkg-query -W -f='${db:Status-Status}\n' "$pkg" 2>/dev/null | grep -qx 'installed'; then
+        if LC_ALL=C dpkg-query -W -f='${db:Status-Status}\n' "$pkg" 2>/dev/null | grep -qx 'installed'; then
             return 0
         fi
         if command -v "$pkg" >/dev/null 2>&1; then
@@ -990,11 +1071,15 @@ pkg_installed() {
     fi
 
     if [[ -d /var/db/pkg ]]; then
-        local clean="$pkg" entry name ver pn
+        local clean="$pkg" entry name ver pn req_slot="" slot_val=""
         while [[ "$clean" == [\>\<=\~]* ]]; do
             clean="${clean#?}"
         done
-        clean="${clean%%:*}"
+        if [[ "$clean" == *:* ]]; then
+            req_slot="${clean#*:}"
+            req_slot="${req_slot%%/*}"
+            clean="${clean%%:*}"
+        fi
         if [[ "$clean" == */* ]]; then
             pn="${clean#*/}"
             for entry in "/var/db/pkg/${clean}-"[0-9]*; do
@@ -1002,6 +1087,11 @@ pkg_installed() {
                 name="${entry##*/}"
                 ver="${name#"${pn}-"}"
                 if [[ "$ver" =~ ^[0-9]+(\.[0-9]+)*[a-z]?((_alpha|_beta|_pre|_rc|_p)[0-9]*)*(-r[0-9]+)?$ ]]; then
+                    if [[ -n "$req_slot" ]]; then
+                        [[ -f "$entry/SLOT" ]] || continue
+                        slot_val="$(<"$entry/SLOT")"
+                        [[ "${slot_val%%/*}" == "$req_slot" ]] || continue
+                    fi
                     return 0
                 fi
             done
@@ -1206,8 +1296,24 @@ check_quickshell() {
 }
 
 shell_component_requirements() {
-    local repo="$1" component version metadata seen=" "
+    local repo="$1" component version metadata seen=" " manifest=""
     [[ -d "$repo" ]] || { log_error "Нет исходников для проверки компонентов: $repo"; return 1; }
+    if [[ -f "$repo/.manifest.json" ]]; then
+        manifest="$repo/.manifest.json"
+    elif [[ -f "$repo/current/.manifest.json" ]]; then
+        manifest="$repo/current/.manifest.json"
+    fi
+    if [[ -n "$manifest" ]] && command -v jq >/dev/null 2>&1; then
+        local reqs=""
+        reqs="$(jq -r '.binaries // {} | to_entries[] | select(.key | test("^serpantinum-(core|audio|gamma)$")) | "\(.key | sub("^serpantinum-"; "")) \(.value.version // "")"' "$manifest" 2>/dev/null || true)"
+        if [[ -n "$reqs" ]]; then
+            while read -r component version; do
+                [[ "$version" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || continue
+                printf '%s %s\n' "$component" "$version"
+            done <<< "$reqs"
+            return 0
+        fi
+    fi
     if [[ -f "$repo/.linka-components" ]]; then
         while read -r component version metadata || [[ -n "$component$version$metadata" ]]; do
             [[ -n "$component" ]] || continue
@@ -1221,7 +1327,7 @@ shell_component_requirements() {
     for component in core audio gamma; do
         metadata="$repo/nix/$component.nix"
         if [[ -f "$metadata" ]]; then
-            version="$(sed -nE 's/.*version[[:space:]]*=[[:space:]]*"([0-9]+(\.[0-9]+){1,3})"[[:space:]]*;.*/\1/p' "$metadata")"
+            version="$(sed -nE 's/.*version[[:space:]]*=[[:space:]]*"([0-9]+(\.[0-9]+){1,3})"[[:space:]]*;.*/\1/p' "$metadata" | head -n1)"
             if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
                 log_error "Не удалось определить версию serpantinum-$component в $metadata"
                 return 1
@@ -1300,10 +1406,72 @@ install_shell_component() (
     log_ok "$binary $version установлен в $BIN_DIR"
 )
 
+materialize_shell_component_links() {
+    local bin tgt real tmp
+    for bin in serpantinum-core serpantinum-audio serpantinum-gamma; do
+        if [[ -L "$BIN_DIR/$bin" ]]; then
+            tgt="$(readlink "$BIN_DIR/$bin" 2>/dev/null || true)"
+            if [[ "$tgt" == "$TARGET_BASE"* || "$tgt" == "$GENERATIONS_BASE"* ]]; then
+                real="$(readlink -f -- "$BIN_DIR/$bin" 2>/dev/null || true)"
+                if [[ -n "$real" && -x "$real" ]]; then
+                    mkdir -p -- "$BIN_DIR" || return 1
+                    tmp="$(mktemp "$BIN_DIR/.$bin.XXXXXXXX")" || return 1
+                    if install -m755 -- "$real" "$tmp" && mv -fT -- "$tmp" "$BIN_DIR/$bin"; then
+                        hash -r
+                    else
+                        rm -f -- "$tmp"
+                        return 1
+                    fi
+                fi
+            fi
+        fi
+    done
+    return 0
+}
+
+sync_cli_symlinks() {
+    local active name src usr_tgt can_root=0
+    active="$(serpantinum_active_tree "$TARGET_BASE")"
+    mkdir -p -- "$BIN_DIR" || return 1
+    if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]] || sudo -n true >/dev/null 2>&1; then
+        can_root=1
+    fi
+    for name in serpantinum serpantinumd; do
+        src="$active/bin/$name"
+        [[ -f "$src" ]] || continue
+        ln -sfn "$src" "$BIN_DIR/$name" || return 1
+        if [[ -L "/usr/local/bin/$name" ]]; then
+            usr_tgt="$(readlink "/usr/local/bin/$name" 2>/dev/null || true)"
+            if [[ "$usr_tgt" == "$TARGET_BASE"* || "$usr_tgt" == "$GENERATIONS_BASE"* ]] && [[ "$usr_tgt" != "$src" ]]; then
+                if [[ "$can_root" -eq 1 ]]; then
+                    run_optional_root ln -sfn "$src" "/usr/local/bin/$name" || true
+                elif [[ -w /usr/local/bin ]]; then
+                    ln -sfn "$src" "/usr/local/bin/$name" || true
+                fi
+            fi
+        fi
+    done
+    for name in serpantinum-core serpantinum-audio serpantinum-gamma; do
+        if [[ -L "/usr/local/bin/$name" && ! -e "/usr/local/bin/$name" ]] && [[ -x "$BIN_DIR/$name" ]]; then
+            usr_tgt="$(readlink "/usr/local/bin/$name" 2>/dev/null || true)"
+            if [[ "$usr_tgt" == "$TARGET_BASE"* || "$usr_tgt" == "$GENERATIONS_BASE"* ]]; then
+                if [[ "$can_root" -eq 1 ]]; then
+                    run_optional_root ln -sfn "$BIN_DIR/$name" "/usr/local/bin/$name" || true
+                elif [[ -w /usr/local/bin ]]; then
+                    ln -sfn "$BIN_DIR/$name" "/usr/local/bin/$name" || true
+                fi
+            fi
+        fi
+    done
+    hash -r
+    return 0
+}
+
 install_shell_components() {
     local repo="$1" requirements component required installed
     export PATH="$BIN_DIR:$PATH"
     hash -r
+    materialize_shell_component_links || true
     requirements="$(shell_component_requirements "$repo")" || return 1
     [[ -n "$requirements" ]] || return 0
     while read -r component required; do
@@ -1560,7 +1728,11 @@ install_dependencies() {
             "x11-terms/kitty wayland"
             "sys-apps/xdg-desktop-portal-gtk wayland"
             "gui-apps/quickshell layer-shell pipewire screencopy"
+            "dev-cpp/cpptrace unwind"
         )
+        if [[ "$OPT_SDDM" == true ]]; then
+            serp_use+=("dev-libs/weston kiosk" "gui-apps/sddm-gentoo-config weston")
+        fi
         for comp in "${compositors[@]}"; do
             c="${comp,,}"
             if [[ "$c" == mango ]]; then
@@ -1570,18 +1742,23 @@ install_dependencies() {
             fi
         done
 
+        local use_target="" uflag
         if [[ -d /etc/portage/package.use ]]; then
-            printf '%s\n' "${serp_use[@]}" | run_root tee /etc/portage/package.use/serpantinum >/dev/null || log_warn 'Gentoo: не удалось записать package.use/serpantinum'
+            use_target="/etc/portage/package.use/serpantinum"
         elif [[ -f /etc/portage/package.use ]]; then
-            local uflag
-            for uflag in "${serp_use[@]}"; do
-                if ! grep -Fxq "$uflag" /etc/portage/package.use 2>/dev/null; then
-                    printf '%s\n' "$uflag" | run_root tee -a /etc/portage/package.use >/dev/null || true
-                fi
-            done
+            use_target="/etc/portage/package.use"
+        elif run_root mkdir -p /etc/portage/package.use; then
+            use_target="/etc/portage/package.use/serpantinum"
         else
-            run_root mkdir -p /etc/portage/package.use || log_warn 'Gentoo: не удалось создать /etc/portage/package.use'
-            printf '%s\n' "${serp_use[@]}" | run_root tee /etc/portage/package.use/serpantinum >/dev/null || log_warn 'Gentoo: не удалось записать package.use/serpantinum'
+            log_warn 'Gentoo: не удалось создать /etc/portage/package.use'
+        fi
+        if [[ -n "$use_target" ]]; then
+            for uflag in "${serp_use[@]}"; do
+                if [[ -f "$use_target" ]] && grep -Fxq "$uflag" "$use_target" 2>/dev/null; then
+                    continue
+                fi
+                printf '%s\n' "$uflag" | run_root tee -a "$use_target" >/dev/null || true
+            done
         fi
 
         gentoo_ensure_guru
@@ -1624,15 +1801,15 @@ install_dependencies() {
 
         local filtered=()
         mapfile -t filtered < <(gentoo_filter_atoms "${target_list[@]}")
-        if [[ ${#filtered[@]} -gt 0 ]]; then
-            target_list=("${filtered[@]}")
-        fi
+        target_list=("${filtered[@]}")
 
-        if ! gentoo_autounmask_resolve "${target_list[@]}"; then
-            log_warn 'Gentoo: autounmask не завершился чисто'
-        fi
+        if [[ ${#target_list[@]} -gt 0 ]]; then
+            if ! gentoo_autounmask_resolve "${target_list[@]}"; then
+                log_warn 'Gentoo: autounmask не завершился чисто'
+            fi
 
-        run_root emerge --ask=n --update --newuse --noreplace --autounmask-continue "${target_list[@]}" || log_warn 'Gentoo: emerge не полный'
+            run_root emerge --ask=n --update --newuse --noreplace --autounmask-continue "${target_list[@]}" || log_warn 'Gentoo: emerge не полный'
+        fi
     fi
 
     for pkg in "${target_list[@]}"; do
@@ -1686,11 +1863,20 @@ ensure_update_dependencies() {
         comps=("${SELECTED_COMPOSITORS_SAVED[@]}")
     fi
 
-    for cmd in matugen quickshell; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            missing+=("$cmd")
+    local mat_ver="" mat_major=""
+    if command -v matugen >/dev/null 2>&1; then
+        mat_ver="$(matugen --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)"
+        mat_major="${mat_ver%%.*}"
+        if [[ ! "$mat_major" =~ ^[0-9]+$ || "$mat_major" -lt 4 ]]; then
+            missing+=("matugen")
         fi
-    done
+    else
+        missing+=("matugen")
+    fi
+
+    if ! command -v quickshell >/dev/null 2>&1; then
+        missing+=("quickshell")
+    fi
 
     for cmd in "${CORE_PKGS[@]}"; do
         if ! pkg_installed "$cmd"; then
@@ -1901,7 +2087,10 @@ gentoo_filter_atoms() {
     fi
 
     for atom in "$@"; do
-        clean_atom="${atom#[><=~]}"
+        clean_atom="$atom"
+        while [[ "$clean_atom" == [\>\<=\~]* ]]; do
+            clean_atom="${clean_atom#?}"
+        done
         c="${clean_atom%%/*}"
         p="${clean_atom##*/}"
         p="${p%%:*}"
@@ -1928,8 +2117,6 @@ gentoo_filter_atoms() {
 
     if [[ ${#out[@]} -gt 0 ]]; then
         printf '%s\n' "${out[@]}"
-    elif [[ $# -gt 0 ]]; then
-        printf '%s\n' "$@"
     fi
 
     return 0
@@ -1952,6 +2139,7 @@ gentoo_apply_autounmask_cfg() {
             fi
             temp="$(run_root mktemp "${target_file}.linka.XXXXXXXX")" || return 1
             if ! run_root cp -a -- "$target_file" "$temp" ||
+               { [[ -s "$temp" ]] && [[ -n "$(run_root tail -c1 -- "$temp" | tr -d '\n')" ]] && ! printf '\n' | run_root tee -a -- "$temp" >/dev/null; } ||
                ! run_root cat -- "$cfg_file" | run_root tee -a -- "$temp" >/dev/null ||
                ! run_root mv -fT -- "$temp" "$target_file"; then
                 run_root rm -f -- "$temp" || true
@@ -1980,7 +2168,7 @@ gentoo_autounmask_resolve() {
     fi
 
     for round_i in 1 2 3 4 5; do
-        if emerge --pretend "$@" >/dev/null 2>&1; then
+        if emerge --pretend --update --newuse --noreplace "$@" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -1988,7 +2176,7 @@ gentoo_autounmask_resolve() {
         before="$(mktemp)" || return 1
         after="$(mktemp)" || { rm -f "$before"; return 1; }
         gentoo_pending_autounmask_cfg > "$before"
-        run_root emerge --pretend --autounmask=y --autounmask-write=y "$@" >/dev/null 2>&1 || true
+        run_root emerge --pretend --update --newuse --noreplace --autounmask=y --autounmask-write=y "$@" >/dev/null 2>&1 || true
         gentoo_pending_autounmask_cfg > "$after"
         created=()
         while IFS= read -r -d '' cfg; do
@@ -2002,7 +2190,7 @@ gentoo_autounmask_resolve() {
         gentoo_apply_autounmask_cfg "${created[@]}" || return 1
     done
 
-    if emerge --pretend "$@" >/dev/null 2>&1; then
+    if emerge --pretend --update --newuse --noreplace "$@" >/dev/null 2>&1; then
         return 0
     fi
 
@@ -2059,7 +2247,7 @@ fedora_enable_terra() {
 
 debian_pkg_available() {
     local pkg="$1" cand
-    cand="$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+    cand="$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
     [[ -n "$cand" && "$cand" != '(none)' ]]
 }
 
@@ -2125,15 +2313,21 @@ debian_ensure_matugen() {
 
 debian_ensure_satty() {
     command -v satty >/dev/null 2>&1 && return 0
-    local arch_pat="" url=""
+    local arch_pat="" fallback_url="" url=""
     case "$(uname -m)" in
-        x86_64)  arch_pat="x86_64-unknown-linux-gnu\\.tar\\.gz$" ;;
-        aarch64) arch_pat="aarch64-unknown-linux-gnu\\.tar\\.gz$" ;;
+        x86_64)
+            arch_pat="x86_64-unknown-linux-gnu\\.tar\\.gz$"
+            fallback_url="https://github.com/gabm/Satty/releases/latest/download/satty-x86_64-unknown-linux-gnu.tar.gz"
+            ;;
+        aarch64)
+            arch_pat="aarch64-unknown-linux-gnu\\.tar\\.gz$"
+            fallback_url="https://github.com/gabm/Satty/releases/latest/download/satty-aarch64-unknown-linux-gnu.tar.gz"
+            ;;
         *)       return 1 ;;
     esac
     log_info 'Загружаю satty из GitHub Releases...'
     url="$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 15 --retry 2 'https://api.github.com/repos/gabm/Satty/releases/latest' 2>/dev/null | jq -r --arg p "$arch_pat" '[.assets[] | select(.name | test($p))][0].browser_download_url // empty' 2>/dev/null || true)"
-    [[ -n "$url" ]] || return 1
+    [[ -n "$url" ]] || url="$fallback_url"
     debian_install_release_tarball "$url" satty
 }
 
@@ -2158,7 +2352,7 @@ ensure_adw_gtk3_theme() {
 
 opensuse_pkg_available() {
     local pkg="$1"
-    zypper --non-interactive --quiet se --provides --match-exact "$pkg" >/dev/null 2>&1
+    LC_ALL=C zypper --non-interactive --quiet se --provides --match-exact "$pkg" >/dev/null 2>&1
 }
 
 opensuse_filter_pkgs() {
@@ -2172,7 +2366,7 @@ opensuse_filter_pkgs() {
     fi
     local pkg out=() miss=() found_names=" "
     local zout=""
-    zout="$(zypper --non-interactive --quiet se -x "$@" 2>/dev/null || true)"
+    zout="$(LC_ALL=C zypper --non-interactive --quiet se -x "$@" 2>/dev/null || true)"
     if [[ -n "$zout" ]]; then
         while IFS= read -r pkg; do
             [[ -n "$pkg" ]] && found_names+="$pkg "
@@ -2230,7 +2424,7 @@ opensuse_ensure_quickshell() {
     [[ -n "$tag" ]] || tag="v0.3.2"
     if command -v nproc >/dev/null 2>&1; then
         jobs="$(nproc)"
-        (( jobs > 6 )) && jobs=6
+        if (( jobs > 6 )); then jobs=6; fi
     fi
 
     work="$(mktemp -d "${TMPDIR:-/tmp}/linka-qs-build.XXXXXXXX")" || return 1
@@ -2290,7 +2484,7 @@ debian_ensure_quickshell() {
     [[ -n "$tag" ]] || tag="v0.3.2"
     if command -v nproc >/dev/null 2>&1; then
         jobs="$(nproc)"
-        (( jobs > 6 )) && jobs=6
+        if (( jobs > 6 )); then jobs=6; fi
     fi
 
     work="$(mktemp -d "${TMPDIR:-/tmp}/linka-qs-build.XXXXXXXX")" || return 1
@@ -2323,7 +2517,7 @@ find_serpantinumd() {
         return 0
     fi
 
-    for cand in "$BIN_DIR/serpantinumd" "$TARGET_BASE/bin/serpantinumd"; do
+    for cand in "$BIN_DIR/serpantinumd" "$TARGET_BASE/current/bin/serpantinumd" "$TARGET_BASE/bin/serpantinumd"; do
         if [[ -x "$cand" ]]; then
             printf '%s\n' "$cand"
             return 0
@@ -2340,23 +2534,23 @@ run_serpantinumd() {
 }
 
 shell_running() {
-    if pgrep -f "$TARGET_BASE/src/quickshell" >/dev/null 2>&1; then
+    if pgrep -u "$UID" -f "$TARGET_BASE/(.*/)?src/quickshell" >/dev/null 2>&1; then
         return 0
     fi
 
-    if pgrep -f "$GENERATIONS_BASE/.*/src/quickshell" >/dev/null 2>&1; then
+    if pgrep -u "$UID" -f "$GENERATIONS_BASE/.*/src/quickshell" >/dev/null 2>&1; then
         return 0
     fi
 
-    if pgrep -x serpantinumd >/dev/null 2>&1; then
+    if pgrep -u "$UID" -x serpantinumd >/dev/null 2>&1; then
         return 0
     fi
 
-    if pgrep -f "$TARGET_BASE/bin/serpantinumd" >/dev/null 2>&1; then
+    if pgrep -u "$UID" -f "$TARGET_BASE/(.*/)?bin/serpantinumd" >/dev/null 2>&1; then
         return 0
     fi
 
-    if pgrep -f "bin/serpantinumd" >/dev/null 2>&1; then
+    if pgrep -u "$UID" -f "$BIN_DIR/serpantinumd" >/dev/null 2>&1; then
         return 0
     fi
 
@@ -2395,11 +2589,11 @@ stop_shell() {
         sleep 1
     done
 
-    pkill -f "$TARGET_BASE/src/quickshell" 2>/dev/null || true
-    pkill -f "$GENERATIONS_BASE/.*/src/quickshell" 2>/dev/null || true
-    pkill -x serpantinumd 2>/dev/null || true
-    pkill -f "$TARGET_BASE/bin/serpantinumd" 2>/dev/null || true
-    pkill -f "$BIN_DIR/serpantinumd" 2>/dev/null || true
+    pkill -u "$UID" -f "$TARGET_BASE/(.*/)?src/quickshell" 2>/dev/null || true
+    pkill -u "$UID" -f "$GENERATIONS_BASE/.*/src/quickshell" 2>/dev/null || true
+    pkill -u "$UID" -x serpantinumd 2>/dev/null || true
+    pkill -u "$UID" -f "$TARGET_BASE/(.*/)?bin/serpantinumd" 2>/dev/null || true
+    pkill -u "$UID" -f "$BIN_DIR/serpantinumd" 2>/dev/null || true
 
     for i in 1 2 3; do
         if ! shell_running; then
@@ -2409,11 +2603,11 @@ stop_shell() {
         sleep 1
     done
 
-    pkill -9 -f "$TARGET_BASE/src/quickshell" 2>/dev/null || true
-    pkill -9 -f "$GENERATIONS_BASE/.*/src/quickshell" 2>/dev/null || true
-    pkill -9 -x serpantinumd 2>/dev/null || true
-    pkill -9 -f "$TARGET_BASE/bin/serpantinumd" 2>/dev/null || true
-    pkill -9 -f "$BIN_DIR/serpantinumd" 2>/dev/null || true
+    pkill -u "$UID" -9 -f "$TARGET_BASE/(.*/)?src/quickshell" 2>/dev/null || true
+    pkill -u "$UID" -9 -f "$GENERATIONS_BASE/.*/src/quickshell" 2>/dev/null || true
+    pkill -u "$UID" -9 -x serpantinumd 2>/dev/null || true
+    pkill -u "$UID" -9 -f "$TARGET_BASE/(.*/)?bin/serpantinumd" 2>/dev/null || true
+    pkill -u "$UID" -9 -f "$BIN_DIR/serpantinumd" 2>/dev/null || true
 
     for i in 1 2 3; do
         if ! shell_running; then
@@ -2448,7 +2642,7 @@ start_shell() {
         local v
         for v in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
                  DESKTOP_SESSION DBUS_SESSION_BUS_ADDRESS HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
-                 NIRI_SOCKET MANGO_INSTANCE_SIGNATURE UMBRIEL_SOCKET QT_QPA_PLATFORM PATH; do
+                 NIRI_SOCKET MANGO_INSTANCE_SIGNATURE UMBRIEL_SOCKET QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME XDG_DATA_DIRS PATH; do
             if [[ -n "${!v:-}" ]]; then
                 env_args+=(--setenv="$v=${!v}")
             fi
@@ -2486,10 +2680,18 @@ kill_serpantinum() {
 
     stop_shell || true
 
-    pkill -9 -f "$TARGET_BASE/src/quickshell" 2>/dev/null || true
-    pkill -9 -x serpantinumd 2>/dev/null || true
-    pkill -9 -f "$TARGET_BASE/bin/serpantinumd" 2>/dev/null || true
-    pkill -9 -f "$BIN_DIR/serpantinumd" 2>/dev/null || true
+    command -v serpantinum-core >/dev/null 2>&1 && timeout 2 serpantinum-core quit >/dev/null 2>&1 || true
+    command -v serpantinum-audio >/dev/null 2>&1 && timeout 2 serpantinum-audio ctl quit >/dev/null 2>&1 || true
+    command -v serpantinum-gamma >/dev/null 2>&1 && timeout 2 serpantinum-gamma quit >/dev/null 2>&1 || true
+
+    pkill -u "$UID" -9 -f "$TARGET_BASE/(.*/)?src/quickshell" 2>/dev/null || true
+    pkill -u "$UID" -9 -f "$GENERATIONS_BASE/.*/src/quickshell" 2>/dev/null || true
+    pkill -u "$UID" -9 -x serpantinumd 2>/dev/null || true
+    pkill -u "$UID" -9 -f "$TARGET_BASE/(.*/)?bin/serpantinumd" 2>/dev/null || true
+    pkill -u "$UID" -9 -f "$BIN_DIR/serpantinumd" 2>/dev/null || true
+    pkill -u "$UID" -9 -x serpantinum-core 2>/dev/null || true
+    pkill -u "$UID" -9 -x serpantinum-audio 2>/dev/null || true
+    pkill -u "$UID" -9 -x serpantinum-gamma 2>/dev/null || true
 
     sleep 1
 
@@ -2632,7 +2834,7 @@ get_wallpaper_dir() {
     local u=''
 
     if [[ -f "$HOME/.config/user-dirs.dirs" ]]; then
-        u="$(sed -n 's/^XDG_PICTURES_DIR="\(.*\)"/\1/p' "$HOME/.config/user-dirs.dirs" | head -n1)"
+        u="$(sed -nE 's/^[[:space:]]*XDG_PICTURES_DIR="?([^"#]*)"?.*/\1/p' "$HOME/.config/user-dirs.dirs" | head -n1)"
         u="${u//\$HOME/$HOME}"
     fi
 
@@ -2874,7 +3076,11 @@ EOF_SDDM
         fi
     elif [[ "$(detect_init_system)" == openrc ]]; then
         if [[ -f /etc/conf.d/display-manager ]]; then
-            run_optional_root sed -i 's/^[#[:space:]]*DISPLAYMANAGER=.*/DISPLAYMANAGER="sddm"/' /etc/conf.d/display-manager 2>/dev/null || true
+            if grep -q '^[#[:space:]]*DISPLAYMANAGER=' /etc/conf.d/display-manager 2>/dev/null; then
+                run_optional_root sed -i 's/^[#[:space:]]*DISPLAYMANAGER=.*/DISPLAYMANAGER="sddm"/' /etc/conf.d/display-manager 2>/dev/null || true
+            else
+                printf 'DISPLAYMANAGER="sddm"\n' | run_optional_root tee -a /etc/conf.d/display-manager >/dev/null || true
+            fi
         else
             printf 'DISPLAYMANAGER="sddm"\n' | run_optional_root tee /etc/conf.d/display-manager >/dev/null || true
         fi
@@ -2907,7 +3113,9 @@ detect_system_language() {
 }
 
 refresh_location() {
-    local script="$TARGET_BASE/src/scripts/location.sh"
+    local active script
+    active="$(serpantinum_active_tree "$TARGET_BASE")"
+    script="$active/src/scripts/location.sh"
 
     if [[ ! -f "$script" ]]; then
         return 0
@@ -2958,10 +3166,13 @@ compositor_config_needs_deploy() {
 }
 
 selected_compositor_config_missing() {
-    local comp
+    local comp saved_str=""
+    if [[ ${#SELECTED_COMPOSITORS_SAVED[@]} -gt 0 ]]; then
+        saved_str="${SELECTED_COMPOSITORS_SAVED[*]}"
+    fi
     for comp in "${SELECTED_COMPOSITORS[@]}"; do
         [[ -d "$PROJECT_ROOT/compositors/$comp" || -d "$PROJECT_ROOT/compositor/$comp" ]] || continue
-        if [[ "$comp" == mango && " ${SELECTED_COMPOSITORS_SAVED[*]} " != *" mango "* ]]; then
+        if [[ "$comp" == mango && " $saved_str " != *" mango "* ]]; then
             return 0
         fi
         if compositor_config_needs_deploy "$comp"; then
@@ -3128,8 +3339,13 @@ copy_tree_full() {
 }
 
 fix_exec_bits() {
-    find "$TARGET_BASE/src" -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
-    find "$TARGET_BASE/bin" -type f -exec chmod +x {} + 2>/dev/null || true
+    local active
+    active="$(serpantinum_active_tree "$TARGET_BASE")"
+    if serpantinum_has_current_layout "$TARGET_BASE"; then
+        return 0
+    fi
+    find "$active/src" -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
+    find "$active/bin" -type f -exec chmod +x {} + 2>/dev/null || true
     return 0
 }
 
@@ -3203,7 +3419,8 @@ deploy_full() {
         mkdir -p "$TARGET_BASE/bin" "$TARGET_BASE/src" "$BIN_DIR"
         ensure_ownership_marker
     else
-        if [[ -e "$TARGET_BASE" ]]; then
+        materialize_shell_component_links || true
+        if [[ -e "$TARGET_BASE" || -L "$TARGET_BASE" ]]; then
             mkdir -p "$BACKUP_BASE"
             backup_dir="${BACKUP_BASE}/target.$(date +%Y%m%d_%H%M%S)"
 
@@ -3336,6 +3553,8 @@ deploy_package() {
         run_optional_root ln -sfn "$TARGET_BASE/bin/serpantinumd" /usr/local/bin/serpantinumd || true
     fi
 
+    sync_cli_symlinks || true
+
     return 0
 }
 
@@ -3364,10 +3583,15 @@ fix_matugen_compat() {
         return 0
     fi
 
-    local qml="$TARGET_BASE/src/quickshell/singletons/theme/Matugen.qml"
-    local cfg="$TARGET_BASE/src/assets/matugen/config.toml"
-    local tpl="$TARGET_BASE/src/assets/matugen/templates"
-    local rc=0
+    if serpantinum_has_current_layout "$TARGET_BASE"; then
+        return 0
+    fi
+
+    local active qml cfg tpl cfg_static rc=0
+    active="$(serpantinum_active_tree "$TARGET_BASE")"
+    qml="$active/src/quickshell/singletons/theme/Matugen.qml"
+    cfg="$active/src/assets/matugen/config.toml"
+    tpl="$active/src/assets/matugen/templates"
 
     matugen_supports_source_color_index || rc=$?
 
@@ -3375,7 +3599,8 @@ fix_matugen_compat() {
         local qml_bak="${qml}.linka-bak"
         cp -a "$qml" "$qml_bak" 2>/dev/null || true
 
-        if sed -i '/source-color-index/d' "$qml"; then
+        if sed -i -E 's/[[:space:]]+--source-color-index([[:space:]]+[0-9]+|=[^[:space:]"'\'']+)?//g' "$qml"; then
+            rm -f "$qml_bak" 2>/dev/null || true
             log_ok 'Matugen: убран флаг --source-color-index (не поддерживается установленным matugen)'
         else
             mv -f "$qml_bak" "$qml" 2>/dev/null || true
@@ -3383,13 +3608,24 @@ fix_matugen_compat() {
         fi
     fi
 
-    if [[ -f "$cfg" && -d "$tpl" ]] && grep -q 'input_path = "templates/' "$cfg"; then
+    if [[ -f "$cfg" && -d "$tpl" ]] && grep -Eq 'input_path = "(templates/|.*/src/assets/matugen/templates/)' "$cfg"; then
         local cfg_bak="${cfg}.linka-bak"
         cp -a "$cfg" "$cfg_bak" 2>/dev/null || true
 
-        if sed -i "s|input_path = \"templates/|input_path = \"$tpl/|g" "$cfg"; then
+        if TPL="$tpl" awk '{
+            tpl = ENVIRON["TPL"] "/"
+            if (match($0, /^[[:space:]]*input_path[[:space:]]*=[[:space:]]*"(templates\/|.*\/src\/assets\/matugen\/templates\/)/)) {
+                prefix = substr($0, 1, index($0, "\""))
+                rest = substr($0, RSTART + RLENGTH)
+                print prefix tpl rest
+            } else {
+                print
+            }
+        }' "$cfg_bak" > "${cfg}.tmp" && chmod --reference="$cfg_bak" "${cfg}.tmp" 2>/dev/null && mv -fT -- "${cfg}.tmp" "$cfg"; then
+            rm -f "$cfg_bak" 2>/dev/null || true
             log_ok 'Matugen: пути шаблонов сделаны абсолютными'
         else
+            rm -f "${cfg}.tmp" 2>/dev/null || true
             mv -f "$cfg_bak" "$cfg" 2>/dev/null || true
             log_warn 'Не удалось поправить matugen config.toml'
         fi
@@ -3404,7 +3640,7 @@ output_path = "~/.config/fastfetch/config.jsonc"
 EOF
     fi
 
-    local cfg_static="$TARGET_BASE/src/assets/matugen/config-static.toml"
+    cfg_static="$active/src/assets/matugen/config-static.toml"
     if [[ -f "$cfg_static" && -f "$tpl/fastfetch.jsonc.template" ]] && ! grep -q '\[templates\.fastfetch\]' "$cfg_static"; then
         cat >> "$cfg_static" <<EOF
 
@@ -3418,13 +3654,16 @@ EOF
 }
 
 matugen_needs_repair() {
-    local repo_qml="$1/src/quickshell/singletons/theme/Matugen.qml"
-    local target_qml="$TARGET_BASE/src/quickshell/singletons/theme/Matugen.qml"
+    local active repo_qml="$1/src/quickshell/singletons/theme/Matugen.qml"
+    local target_qml
     local rc=0
 
     if [[ "${SERPANTINUM_MATUGEN_COMPAT:-auto}" == "0" ]]; then
         return 1
     fi
+
+    active="$(serpantinum_active_tree "$TARGET_BASE")"
+    target_qml="$active/src/quickshell/singletons/theme/Matugen.qml"
 
     if [[ -f "$repo_qml" && ! -f "$target_qml" ]]; then
         return 0
@@ -3590,7 +3829,7 @@ rotate_backups() {
 }
 
 backup_update_state() {
-    local staging final pointer_tmp
+    local staging final pointer_tmp sitem sname
     UPDATE_BACKUP_DIR=""
     [[ ! -L "$CONFIG_DIR" && ! -L "$STATE_DIR" && ! -L "$STATE_DIR/sounds" && ! -L "$BACKUP_BASE" ]] || return 1
     mkdir -p "$BACKUP_BASE" "$STATE_DIR" || return 1
@@ -3598,12 +3837,27 @@ backup_update_state() {
     final="$BACKUP_BASE/update.$(date +%Y%m%d_%H%M%S).${staging##*.}"
     if ! mkdir -p "$staging/config" "$staging/sounds" "$staging/state" ||
        { [[ -e "$CONFIG_DIR" || -L "$CONFIG_DIR" ]] && ! cp -a "$CONFIG_DIR/." "$staging/config/"; } ||
-       { [[ -e "$STATE_DIR/sounds" || -L "$STATE_DIR/sounds" ]] && ! cp -a "$STATE_DIR/sounds/." "$staging/sounds/"; } ||
-       ! cp -a "$STATE_DIR/." "$staging/state/"; then
+       { [[ -e "$STATE_DIR/sounds" || -L "$STATE_DIR/sounds" ]] && ! cp -a "$STATE_DIR/sounds/." "$staging/sounds/"; }; then
         rm -rf -- "$staging"
         log_error 'Не удалось сохранить настройки и состояние; обновление отменено.'
         return 1
     fi
+    shopt -s nullglob dotglob
+    for sitem in "$STATE_DIR"/*; do
+        sname="${sitem##*/}"
+        case "$sname" in
+            .|..|auto.log|auto.log.1|auto.pid|auto.conf|.last-update-backup|.linka-journal|.linka-rollback|sounds)
+                continue
+                ;;
+        esac
+        if ! cp -a -- "$sitem" "$staging/state/"; then
+            shopt -u nullglob dotglob
+            rm -rf -- "$staging"
+            log_error 'Не удалось сохранить настройки и состояние; обновление отменено.'
+            return 1
+        fi
+    done
+    shopt -u nullglob dotglob
     if ! printf 'version=%s\ncommit=%s\ntime=%s\n' "$OLD_VERSION" "$OLD_COMMIT" "$(date -Is)" > "$staging/manifest" ||
        ! : > "$staging/.complete" || ! mv -T -- "$staging" "$final"; then
         rm -rf -- "$staging"
@@ -3646,12 +3900,16 @@ restore_snapshot_tree() {
     fi
     while IFS= read -r -d '' path; do
         relative="${path#"$destination"/}"
-        if [[ "$destination" == "$STATE_DIR" && ( "$relative" == .linka-journal || "$relative" == .linka-rollback ) ]]; then
-            continue
+        if [[ "$destination" == "$STATE_DIR" ]]; then
+            case "$relative" in
+                .linka-journal|.linka-rollback|.last-update-backup|auto.log|auto.log.1|auto.pid|auto.conf|sounds|sounds/*)
+                    continue
+                    ;;
+            esac
         fi
         original="$snapshot/$relative"
         if [[ ! -e "$original" && ! -L "$original" ]] ||
-           [[ "$(stat -c %F -- "$path")" != "$(stat -c %F -- "$original")" ]]; then
+           [[ "$(LC_ALL=C stat -c %F -- "$path")" != "$(LC_ALL=C stat -c %F -- "$original")" ]]; then
             rm -rf -- "$path" || { rm -f -- "$list"; return 1; }
         fi
     done < "$list"
@@ -3821,24 +4079,24 @@ EOF
     local OSC8_END=$'\e]8;;\a'
 
     local user_name="${USER:-$(whoami)}"
-    local os_name
-    os_name="$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2 | sed "s/[\x27\"]//g")"
+    local os_name=""
+    os_name="$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | sed "s/[\x27\"]//g" || true)"
     [[ -z "$os_name" ]] && os_name="${DISTRO:-Linux}"
 
-    local cpu_info
-    cpu_info="$(grep -m 1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs)"
+    local cpu_info=""
+    cpu_info="$(grep -m 1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' || true)"
     [[ -z "$cpu_info" ]] && cpu_info="Unknown CPU"
 
-    local gpu_info
-    gpu_info="$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed -E 's/^[0-9a-f:.]+ [^:]+: //; s/ \(rev [0-9a-f]+\)//' | head -n 1 | xargs)"
+    local gpu_info=""
+    gpu_info="$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed -E 's/^[0-9a-f:.]+ [^:]+: //; s/ \(rev [0-9a-f]+\)//' | head -n 1 | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' || true)"
     [[ -z "$gpu_info" ]] && gpu_info="Unknown GPU"
 
     local target_ver="${TARGET_VERSION:-}"
     if [[ -z "$target_ver" ]]; then
         target_ver="$(get_installed_version 2>/dev/null || echo "2.2.4")"
     fi
-    local target_commit="${SHELL_COMMIT:-}"
-    if [[ -z "$target_commit" ]]; then
+    local target_commit="${TARGET_COMMIT:-}"
+    if [[ -z "$target_commit" || "$target_commit" == unknown ]]; then
         target_commit="$(get_installed_commit 2>/dev/null || echo "unknown")"
     fi
     local short_commit="${target_commit:0:7}"
@@ -4216,6 +4474,12 @@ linka_main_menu() {
     printf "\e[?25l" 2>/dev/null || true
 
     while true; do
+        INSTALL_STATE="$(detect_install_state)"
+        OLD_VERSION="$(get_installed_version 2>/dev/null || echo "2.2.4")"
+        if [[ -z "${PROJECT_ROOT:-}" ]]; then
+            TARGET_VERSION="$(get_target_version "$CACHE_BASE" 2>/dev/null || echo "$OLD_VERSION")"
+            TARGET_COMMIT="$(get_installed_commit 2>/dev/null || echo "unknown")"
+        fi
         draw_banner
         local rendered_lines=0
 
@@ -4314,12 +4578,14 @@ linka_main_menu() {
                     SKIP_INSTALLER_UI=true
                     if [[ "$INSTALL_STATE" == "current" ]]; then
                         FORCE_UPDATE=0
-                        prepare_environment
-                        linka_run_reported update flow_update || true
+                        if prepare_environment; then
+                            linka_run_reported update flow_update || true
+                        fi
                     else
                         FORCE_UPDATE=0
-                        prepare_environment
-                        linka_run_reported install flow_install install || true
+                        if prepare_environment; then
+                            linka_run_reported install flow_install install || true
+                        fi
                     fi
                     SKIP_INSTALLER_UI=false
                     end_session
@@ -4333,8 +4599,9 @@ linka_main_menu() {
                         cleanup_terminal
                         SKIP_INSTALLER_UI=true
                         FORCE_UPDATE=0
-                        prepare_environment
-                        linka_run_reported reinstall flow_install reinstall || true
+                        if prepare_environment; then
+                            linka_run_reported reinstall flow_install reinstall || true
+                        fi
                         SKIP_INSTALLER_UI=false
                         end_session
                         read -r -p 'Нажмите Enter для продолжения...' _ || true
@@ -4380,12 +4647,14 @@ linka_main_menu() {
                             SKIP_INSTALLER_UI=true
                             if [[ "$INSTALL_STATE" == "current" ]]; then
                                 FORCE_UPDATE=0
-                                prepare_environment
-                                linka_run_reported update flow_update || true
+                                if prepare_environment; then
+                                    linka_run_reported update flow_update || true
+                                fi
                             else
                                 FORCE_UPDATE=0
-                                prepare_environment
-                                linka_run_reported install flow_install install || true
+                                if prepare_environment; then
+                                    linka_run_reported install flow_install install || true
+                                fi
                             fi
                             SKIP_INSTALLER_UI=false
                             end_session
@@ -4399,8 +4668,9 @@ linka_main_menu() {
                                 cleanup_terminal
                                 SKIP_INSTALLER_UI=true
                                 FORCE_UPDATE=0
-                                prepare_environment
-                                linka_run_reported reinstall flow_install reinstall || true
+                                if prepare_environment; then
+                                    linka_run_reported reinstall flow_install reinstall || true
+                                fi
                                 SKIP_INSTALLER_UI=false
                                 end_session
                                 read -r -p 'Нажмите Enter для продолжения...' _ || true
@@ -4451,7 +4721,11 @@ linka_main_menu() {
                     read -r -p 'Откатить файлы оболочки и настройки? [y/N] ' confirm_rollback || true
                     if [[ "$confirm_rollback" =~ ^[Yy]$ ]]; then
                         acquire_lock
-                        linka_recover_transaction && linka_run_reported rollback linka_rollback || true
+                        if [[ -f "$STATE_DIR/.linka-journal" ]]; then
+                            linka_run_reported rollback linka_recover_transaction || true
+                        else
+                            linka_run_reported rollback linka_rollback || true
+                        fi
                         end_session
                     fi
                     read -r -p 'Нажмите Enter для продолжения...' _ || true
@@ -4558,12 +4832,15 @@ auto_network_ok() {
 auto_adopt_session_env() {
     local pid="" line
 
-    pid="$(pgrep -f "$TARGET_BASE/src/quickshell" 2>/dev/null | head -n1 || true)"
+    pid="$(pgrep -u "$UID" -f "$TARGET_BASE/(.*/)?src/quickshell" 2>/dev/null | head -n1 || true)"
     if [[ -z "$pid" ]]; then
-        pid="$({ pgrep -f "$TARGET_BASE/bin/serpantinumd" || pgrep -f "$BIN_DIR/serpantinumd"; } 2>/dev/null | head -n1 || true)"
+        pid="$(pgrep -u "$UID" -f "$GENERATIONS_BASE/.*/src/quickshell" 2>/dev/null | head -n1 || true)"
     fi
     if [[ -z "$pid" ]]; then
-        pid="$({ pgrep -x niri || pgrep -x Hyprland || pgrep -x sway || pgrep -x mango || pgrep -x umbriel; } 2>/dev/null | head -n1 || true)"
+        pid="$({ pgrep -u "$UID" -f "$TARGET_BASE/(.*/)?bin/serpantinumd" || pgrep -u "$UID" -f "$BIN_DIR/serpantinumd"; } 2>/dev/null | head -n1 || true)"
+    fi
+    if [[ -z "$pid" ]]; then
+        pid="$({ pgrep -u "$UID" -x niri || pgrep -u "$UID" -x Hyprland || pgrep -u "$UID" -x sway || pgrep -u "$UID" -x mango || pgrep -u "$UID" -x umbriel; } 2>/dev/null | head -n1 || true)"
     fi
 
     if [[ -z "$pid" || ! -r "/proc/$pid/environ" ]]; then
@@ -4574,7 +4851,8 @@ auto_adopt_session_env() {
         case "$line" in
             WAYLAND_DISPLAY=*|DISPLAY=*|XDG_RUNTIME_DIR=*|XDG_CURRENT_DESKTOP=*|\
             XDG_SESSION_TYPE=*|DESKTOP_SESSION=*|DBUS_SESSION_BUS_ADDRESS=*|\
-            HYPRLAND_INSTANCE_SIGNATURE=*|SWAYSOCK=*|NIRI_SOCKET=*|MANGO_INSTANCE_SIGNATURE=*|UMBRIEL_SOCKET=*|QT_QPA_PLATFORM=*)
+            HYPRLAND_INSTANCE_SIGNATURE=*|SWAYSOCK=*|NIRI_SOCKET=*|MANGO_INSTANCE_SIGNATURE=*|UMBRIEL_SOCKET=*|\
+            QT_QPA_PLATFORM=*|QT_QPA_PLATFORMTHEME=*|XDG_DATA_DIRS=*)
                 export "${line?}"
                 ;;
         esac
@@ -4822,7 +5100,7 @@ auto_reboot_hint() {
         local zbin rc=0
         zbin="$(command -v zypper 2>/dev/null || true)"
         [[ -n "$zbin" ]] || return 1
-        "$zbin" --non-interactive needs-rebooting >/dev/null 2>&1 || rc=$?
+        LC_ALL=C "$zbin" --non-interactive needs-rebooting >/dev/null 2>&1 || rc=$?
         [[ "$rc" -eq 102 ]]
         return $?
     fi
@@ -4831,7 +5109,7 @@ auto_reboot_hint() {
     if [[ -z "$bin" ]]; then
         return 1
     fi
-    out="$("$bin" needs-restarting -r 2>&1 || true)"
+    out="$(LC_ALL=C "$bin" needs-restarting -r 2>&1 || true)"
     grep -qi 'reboot is required' <<< "$out"
 }
 
@@ -4856,7 +5134,7 @@ auto_system_opensuse() {
         return 0
     fi
 
-    out="$("$bin" --non-interactive --quiet list-updates 2>/dev/null || true)"
+    out="$(LC_ALL=C "$bin" --non-interactive --quiet list-updates 2>/dev/null || true)"
     n="$(awk -F'|' 'NF>=3 && $1 ~ /v/ {c++} END {print c+0}' <<< "$out")"
 
     if [[ "$n" -eq 0 ]]; then
@@ -5259,7 +5537,7 @@ auto_daemon() {
 
     mkdir -p "$STATE_DIR"
     printf '%s\n' "$$" > "$AUTO_PID_FILE"
-    trap 'kill "${AUTO_SLEEP_PID:-0}" 2>/dev/null || true; rm -f "$AUTO_PID_FILE"; cleanup_terminal' EXIT
+    trap 'if [[ -n "${AUTO_SLEEP_PID:-}" ]]; then kill "$AUTO_SLEEP_PID" 2>/dev/null || true; fi; rm -f "$AUTO_PID_FILE"; cleanup_terminal' EXIT
 
     sleep "${LINKA_AUTO_FIRST_DELAY:-300}" & AUTO_SLEEP_PID=$!
     wait "$AUTO_SLEEP_PID" || true
@@ -5518,10 +5796,19 @@ auto_main() {
 }
 
 linka_stage_shell() {
-    local repo="$1" stage="$2" path parent part prefix old
+    local repo="$1" stage="$2" path parent part prefix old active
     [[ -d "$TARGET_BASE" ]] || return 1
-    if [[ -d "$TARGET_BASE" ]]; then
+    active="$(serpantinum_active_tree "$TARGET_BASE")"
+    if serpantinum_has_current_layout "$TARGET_BASE"; then
+        cp -a --reflink=auto "$active/." "$stage/" || return 1
+        rm -rf -- "$stage/.manifest.json" "$stage/libexec" "$stage/current" "$stage/versions" "$stage/objects"
+        if [[ -f "$TARGET_BASE/.serpantinum-managed" && ! -f "$stage/.serpantinum-managed" ]]; then
+            cp -a -- "$TARGET_BASE/.serpantinum-managed" "$stage/.serpantinum-managed" || true
+        fi
+        chmod -R u+w -- "$stage" 2>/dev/null || true
+    elif [[ -d "$TARGET_BASE" ]]; then
         cp -a --reflink=auto "$TARGET_BASE/." "$stage/" || return 1
+        chmod -R u+w -- "$stage" 2>/dev/null || true
     fi
     if [[ -n "$OLD_COMMIT" && "$OLD_COMMIT" != unknown ]] && git -C "$repo" cat-file -e "${OLD_COMMIT}^{commit}" 2>/dev/null; then
         while IFS= read -r -d '' old; do
@@ -5583,7 +5870,7 @@ linka_journal_write() {
 linka_switch_generation() {
     local next="$1" temp="$TARGET_BASE.linka-next.$$"
     [[ -d "$next" && ! -L "$next" ]] || return 1
-    ln -s -- "$next" "$temp" || return 1
+    ln -sfn -- "$next" "$temp" || return 1
     if [[ -d "$TARGET_BASE" && ! -L "$TARGET_BASE" ]]; then
         rm -f -- "$temp"
         return 1
@@ -5604,6 +5891,7 @@ linka_restore_transaction() {
     if [[ -d "$previous" ]]; then
         stop_shell || true
         linka_switch_generation "$previous" || failed=1
+        sync_cli_symlinks || true
     elif [[ ! -d "$TARGET_BASE" ]]; then
         failed=1
     fi
@@ -5623,33 +5911,46 @@ linka_restore_transaction() {
 }
 
 linka_recover_transaction() {
-    local journal="$STATE_DIR/.linka-journal" previous next backup was
+    local journal="$STATE_DIR/.linka-journal" previous next backup was gen_root bak_root
     [[ -f "$journal" ]] || return 0
     mapfile -t _linka_journal < "$journal"
     previous="${_linka_journal[0]:-}"
     next="${_linka_journal[1]:-}"
     backup="${_linka_journal[2]:-}"
     was="${_linka_journal[3]:-0}"
-    [[ "$(realpath -m -- "$previous")" == "$GENERATIONS_BASE"/* &&
-       "$(realpath -m -- "$next")" == "$GENERATIONS_BASE"/* &&
-       "$(realpath -m -- "$backup")" == "$BACKUP_BASE"/* ]] || return 1
+    gen_root="$(realpath -m -- "$GENERATIONS_BASE")"
+    bak_root="$(realpath -m -- "$BACKUP_BASE")"
+    [[ "$(realpath -m -- "$previous")" == "$gen_root"/* &&
+       "$(realpath -m -- "$next")" == "$gen_root"/* &&
+       "$(realpath -m -- "$backup")" == "$bak_root"/* ]] || return 1
     UPDATE_BACKUP_DIR="$backup"
     linka_restore_transaction "$previous" "$was"
 }
 
 linka_health_check() {
-    local generation="$1" i
+    local generation="$1" i appeared=0
+    for i in 1 2 3 4 5 6; do
+        if pgrep -u "$UID" -f "$generation/(.*/)?src/quickshell" >/dev/null 2>&1; then
+            appeared=1
+            break
+        fi
+        sleep 0.5
+    done
+    [[ "$appeared" -eq 1 ]] || return 1
     for i in 1 2 3 4 5; do
         sleep 1
-        pgrep -f "$generation/src/quickshell" >/dev/null 2>&1 || return 1
+        pgrep -u "$UID" -f "$generation/(.*/)?src/quickshell" >/dev/null 2>&1 || return 1
     done
     return 0
 }
 
 linka_prune_generations() {
-    local current="$1" previous="$2" path
+    local current="$1" previous="$2" path cur_real prev_real path_real
+    cur_real="$(readlink -f -- "$current" 2>/dev/null || printf '%s' "$current")"
+    prev_real="$(readlink -f -- "$previous" 2>/dev/null || printf '%s' "$previous")"
     while IFS= read -r -d '' path; do
-        [[ "$path" == "$current" || "$path" == "$previous" ]] && continue
+        path_real="$(readlink -f -- "$path" 2>/dev/null || printf '%s' "$path")"
+        [[ "$path" == "$current" || "$path" == "$previous" || "$path_real" == "$cur_real" || "$path_real" == "$prev_real" ]] && continue
         rm -rf -- "$path" || return 1
     done < <(find "$GENERATIONS_BASE" -mindepth 1 -maxdepth 1 -type d -print0)
 }
@@ -5663,7 +5964,7 @@ linka_update_session_ready() {
 }
 
 transactional_deploy_update() {
-    local repo="$1" next previous was=0
+    local repo="$1" next previous was=0 rb_tmp comp saved_str=""
     mkdir -p "$GENERATIONS_BASE" || return 1
     next="$(mktemp -d "$GENERATIONS_BASE/generation.XXXXXXXX")" || return 1
     if ! linka_stage_shell "$repo" "$next"; then
@@ -5686,6 +5987,7 @@ transactional_deploy_update() {
         rmdir -- "$previous" || return 1
     fi
     linka_journal_write "$previous" "$next" "$UPDATE_BACKUP_DIR" "$was" || return 1
+    materialize_shell_component_links || true
     if [[ "$was" == 1 ]] && ! stop_shell; then
         rm -f -- "$STATE_DIR/.linka-journal"
         log_error 'Оболочка не остановилась; переключение отменено.'
@@ -5697,10 +5999,22 @@ transactional_deploy_update() {
             return 1
         fi
     fi
-    if ! linka_switch_generation "$next"; then
+    if ! linka_switch_generation "$next" || ! sync_cli_symlinks; then
         linka_restore_transaction "$previous" "$was" || true
         return 1
     fi
+    if [[ ${#SELECTED_COMPOSITORS_SAVED[@]} -gt 0 ]]; then
+        saved_str="${SELECTED_COMPOSITORS_SAVED[*]}"
+    fi
+    for comp in "${SELECTED_COMPOSITORS[@]}"; do
+        [[ -d "$repo/compositors/$comp" || -d "$repo/compositor/$comp" ]] || continue
+        if { [[ "$comp" == mango && " $saved_str " != *" mango "* ]] || compositor_config_needs_deploy "$comp"; }; then
+            if ! deploy_compositor_config "$repo" "$comp"; then
+                linka_restore_transaction "$previous" "$was" || true
+                return 1
+            fi
+        fi
+    done
     if ! sync_sounds_from_repo "$repo" ||
        ! merge_serpantinum_config "$repo" ||
        ! start_shell ||
@@ -5713,7 +6027,12 @@ transactional_deploy_update() {
     if [[ "$was" == 0 ]]; then
         stop_shell || log_warn 'Проверочная оболочка продолжает работать.'
     fi
-    printf '%s\n%s\n' "$previous" "$UPDATE_BACKUP_DIR" > "$STATE_DIR/.linka-rollback" || return 1
+    rb_tmp="$(mktemp "$STATE_DIR/.linka-rollback.XXXXXXXX")" || return 1
+    if ! printf '%s\n%s\n' "$previous" "$UPDATE_BACKUP_DIR" > "$rb_tmp" ||
+       ! mv -fT -- "$rb_tmp" "$STATE_DIR/.linka-rollback"; then
+        rm -f -- "$rb_tmp"
+        return 1
+    fi
     rm -f -- "$STATE_DIR/.linka-journal"
     linka_prune_generations "$next" "$previous" || log_warn 'Не удалось удалить старые поколения оболочки.'
     log_ok "Обновлён: $TARGET_VERSION ($TARGET_COMMIT)."
@@ -5721,13 +6040,15 @@ transactional_deploy_update() {
 }
 
 linka_rollback() {
-    local record="$STATE_DIR/.linka-rollback" previous backup current was=0
+    local record="$STATE_DIR/.linka-rollback" previous backup current was=0 gen_root bak_root
     [[ -f "$record" ]] || { log_error 'Нет сохранённого поколения для отката.'; return 1; }
     mapfile -t _linka_rollback < "$record"
     previous="${_linka_rollback[0]:-}"
     backup="${_linka_rollback[1]:-}"
-    [[ "$(realpath -m -- "$previous")" == "$GENERATIONS_BASE"/* && -d "$previous" &&
-       "$(realpath -m -- "$backup")" == "$BACKUP_BASE"/* && -f "$backup/.complete" ]] || return 1
+    gen_root="$(realpath -m -- "$GENERATIONS_BASE")"
+    bak_root="$(realpath -m -- "$BACKUP_BASE")"
+    [[ "$(realpath -m -- "$previous")" == "$gen_root"/* && -d "$previous" &&
+       "$(realpath -m -- "$backup")" == "$bak_root"/* && -f "$backup/.complete" ]] || return 1
     [[ -L "$TARGET_BASE" ]] || return 1
     current="$(readlink -f -- "$TARGET_BASE")" || return 1
     UPDATE_BACKUP_DIR="$backup"
@@ -5735,6 +6056,7 @@ linka_rollback() {
     linka_journal_write "$previous" "$current" "$backup" "$was" || return 1
     if [[ "$was" == 1 ]]; then stop_shell || return 1; fi
     if ! linka_switch_generation "$previous" ||
+       ! sync_cli_symlinks ||
        ! restore_update_config || ! restore_update_sounds || ! restore_update_state ||
        { [[ "$was" == 1 ]] && ! start_shell_unless_idle 1; }; then
         log_error "Откат не завершён. Сохранён журнал: $STATE_DIR/.linka-journal"
@@ -5810,12 +6132,13 @@ doctor_portal_env_status() {
 }
 
 doctor_shell_proc_status() {
-    local pid cmdline count=0 first_pid="" qml_arg="" token prev_p=0 active_gen="" proc_real=""
-    active_gen="$(readlink -f -- "$TARGET_BASE" 2>/dev/null || true)"
+    local pid cmdline count=0 first_pid="" qml_arg="" token prev_p=0 active_tree="" active_gen="" proc_real=""
+    active_tree="$(serpantinum_active_tree "$TARGET_BASE")"
+    active_gen="$(readlink -f -- "$active_tree" 2>/dev/null || true)"
     while IFS= read -r pid; do
         [[ -n "$pid" && -r "/proc/$pid/cmdline" ]] || continue
         cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-        if [[ "$cmdline" == *"$TARGET_BASE/src/quickshell"* || "$cmdline" == *"$GENERATIONS_BASE/"*"/src/quickshell"* || "$cmdline" == *"/serpantinum"*"/src/quickshell"* ]]; then
+        if [[ "$cmdline" == *"$TARGET_BASE/"*"src/quickshell"* || "$cmdline" == *"$TARGET_BASE/src/quickshell"* || "$cmdline" == *"$GENERATIONS_BASE/"*"/src/quickshell"* || "$cmdline" == *"/serpantinum"*"/src/quickshell"* ]]; then
             count=$((count + 1))
             if [[ -z "$first_pid" ]]; then
                 first_pid="$pid"
@@ -5826,7 +6149,11 @@ doctor_shell_proc_status() {
                         qml_arg="$token"
                         break
                     fi
-                    [[ "$token" == "-p" || "$token" == "--path" ]] && prev_p=1
+                    case "$token" in
+                        -p|--path|-c|--config) prev_p=1 ;;
+                        --path=*) qml_arg="${token#--path=}"; break ;;
+                        --config=*) qml_arg="${token#--config=}"; break ;;
+                    esac
                 done < "/proc/$pid/cmdline"
             fi
         fi
@@ -5853,13 +6180,21 @@ doctor_shell_proc_status() {
 
 doctor_cli_links_ok() {
     [[ -d "$TARGET_BASE" ]] || return 0
-    local name src_real dst_real
+    local active name src_real dst_real checked=0
+    active="$(serpantinum_active_tree "$TARGET_BASE")"
     for name in serpantinum serpantinumd; do
-        [[ -f "$TARGET_BASE/bin/$name" ]] || continue
-        [[ -x "$TARGET_BASE/bin/$name" && -x "$BIN_DIR/$name" ]] || return 1
-        src_real="$(readlink -f -- "$TARGET_BASE/bin/$name" 2>/dev/null || true)"
+        [[ -f "$active/bin/$name" ]] || continue
+        checked=1
+        [[ -x "$active/bin/$name" && -x "$BIN_DIR/$name" ]] || return 1
+        src_real="$(readlink -f -- "$active/bin/$name" 2>/dev/null || true)"
         dst_real="$(readlink -f -- "$BIN_DIR/$name" 2>/dev/null || true)"
         [[ -n "$src_real" && "$src_real" == "$dst_real" ]] || return 1
+    done
+    [[ "$checked" -eq 1 ]] || return 1
+    for name in serpantinum-core serpantinum-audio serpantinum-gamma; do
+        if [[ -L "$BIN_DIR/$name" && ! -e "$BIN_DIR/$name" ]]; then
+            return 1
+        fi
     done
     return 0
 }
@@ -5930,6 +6265,20 @@ linka_doctor() {
         printf 'Quickshell: отсутствует\n'
         failed=1
     fi
+    local mat_ver="" mat_major=""
+    if command -v matugen >/dev/null 2>&1; then
+        mat_ver="$(matugen --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)"
+        mat_major="${mat_ver%%.*}"
+        if [[ "$mat_major" =~ ^[0-9]+$ && "$mat_major" -ge 4 ]]; then
+            printf 'Matugen: %s\n' "$mat_ver"
+        else
+            printf 'Matugen: устаревшая версия %s (нужна 4+)\n' "${mat_ver:-неизвестна}"
+            failed=1
+        fi
+    else
+        printf 'Matugen: отсутствует\n'
+        failed=1
+    fi
     for comp in "${comps[@]}"; do
         if is_compositor_installed "$comp"; then
             printf 'Композитор %s: установлен\n' "$comp"
@@ -5954,14 +6303,17 @@ linka_doctor() {
             fixable=1
         fi
         local component_repo="${PROJECT_ROOT:-$CACHE_BASE}"
-        [[ ! -f "$TARGET_BASE/.linka-components" ]] || component_repo="$TARGET_BASE"
+        if [[ -f "$TARGET_BASE/current/.manifest.json" || -f "$TARGET_BASE/.linka-components" ]]; then
+            component_repo="$TARGET_BASE"
+        fi
         if [[ -d "$component_repo" ]]; then
             verify_shell_components "$component_repo" || failed=1
         else
             log_error 'Нет локального кэша Serpantinum для проверки версий компонентов.'
             failed=1
         fi
-        printf 'Коммит: %s\n' "$(state_get SHELL_COMMIT)"
+        printf 'Версия: %s\n' "$(get_installed_version)"
+        printf 'Коммит: %s\n' "$(get_installed_commit)"
     fi
     if [[ "$session_active" == 1 ]]; then
         if portal_st="$(doctor_portal_env_status)"; then
@@ -6024,11 +6376,15 @@ linka_repair_session() {
 
     if [[ -d "$TARGET_BASE" ]] && ! doctor_cli_links_ok; then
         log_info 'Восстанавливаю исполняемые права и симлинки serpantinum/serpantinumd...'
-        mkdir -p "$BIN_DIR"
+        local active repair_comp
+        active="$(serpantinum_active_tree "$TARGET_BASE")"
         fix_exec_bits || true
-        ln -sfn "$TARGET_BASE/bin/serpantinum" "$BIN_DIR/serpantinum"
-        ln -sfn "$TARGET_BASE/bin/serpantinumd" "$BIN_DIR/serpantinumd"
-        hash -r
+        for repair_comp in serpantinum-core serpantinum-audio serpantinum-gamma; do
+            if [[ -L "$BIN_DIR/$repair_comp" && ! -e "$BIN_DIR/$repair_comp" && -x "$active/libexec/$repair_comp" ]]; then
+                ln -sfn "$active/libexec/$repair_comp" "$BIN_DIR/$repair_comp"
+            fi
+        done
+        sync_cli_symlinks || true
         if doctor_cli_links_ok; then
             log_ok 'Симлинки CLI восстановлены.'
             fixed=$((fixed + 1))
@@ -6040,7 +6396,7 @@ linka_repair_session() {
 
     if [[ -e "$CONFIG_FILE" ]] && ! doctor_settings_json_ok; then
         mkdir -p "$BACKUP_BASE" "$CONFIG_DIR"
-        local corrupt_copy="$BACKUP_BASE/settings.corrupt.$(date +%Y%m%d_%H%M%S).json"
+        local corrupt_copy="$BACKUP_BASE/settings.corrupt.$(date +%Y%m%d_%H%M%S).json" cfg_tmp active_tpl
         cp -a -- "$CONFIG_FILE" "$corrupt_copy" 2>/dev/null || true
         log_warn "Повреждённый settings.json сохранён в $corrupt_copy"
         while IFS= read -r cand; do
@@ -6050,18 +6406,25 @@ linka_repair_session() {
                 break
             fi
         done < <(find "$BACKUP_BASE" -type f -name 'settings.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
-        if [[ -n "$latest_bak" ]]; then
-            cp -a -- "$latest_bak" "$CONFIG_FILE"
-            log_ok "Восстановлен валидный settings.json из $latest_bak"
-            fixed=$((fixed + 1))
-        elif [[ -f "$CACHE_BASE/config/serpantinum/settings.json" ]] && jq empty "$CACHE_BASE/config/serpantinum/settings.json" >/dev/null 2>&1; then
-            cp -a -- "$CACHE_BASE/config/serpantinum/settings.json" "$CONFIG_FILE"
-            log_ok 'Восстановлен шаблонный settings.json из локального кэша.'
-            fixed=$((fixed + 1))
-        else
-            printf '{}\n' > "$CONFIG_FILE"
-            log_ok 'Создан чистый settings.json.'
-            fixed=$((fixed + 1))
+        active_tpl="$(serpantinum_active_tree "$TARGET_BASE")/config/serpantinum/settings.json"
+        cfg_tmp="$(mktemp "$CONFIG_DIR/.settings.XXXXXX")" || { failed=1; cfg_tmp=""; }
+        if [[ -n "$cfg_tmp" ]]; then
+            if [[ -n "$latest_bak" ]] && cp -a -- "$latest_bak" "$cfg_tmp" && mv -fT -- "$cfg_tmp" "$CONFIG_FILE"; then
+                log_ok "Восстановлен валидный settings.json из $latest_bak"
+                fixed=$((fixed + 1))
+            elif [[ -f "$CACHE_BASE/config/serpantinum/settings.json" ]] && jq empty "$CACHE_BASE/config/serpantinum/settings.json" >/dev/null 2>&1 && cp -a -- "$CACHE_BASE/config/serpantinum/settings.json" "$cfg_tmp" && mv -fT -- "$cfg_tmp" "$CONFIG_FILE"; then
+                log_ok 'Восстановлен шаблонный settings.json из локального кэша.'
+                fixed=$((fixed + 1))
+            elif [[ -f "$active_tpl" ]] && jq empty "$active_tpl" >/dev/null 2>&1 && cp -a -- "$active_tpl" "$cfg_tmp" && mv -fT -- "$cfg_tmp" "$CONFIG_FILE"; then
+                log_ok 'Восстановлен шаблонный settings.json из активного дерева.'
+                fixed=$((fixed + 1))
+            elif printf '{}\n' > "$cfg_tmp" && mv -fT -- "$cfg_tmp" "$CONFIG_FILE"; then
+                log_ok 'Создан чистый settings.json.'
+                fixed=$((fixed + 1))
+            else
+                rm -f -- "$cfg_tmp"
+                failed=1
+            fi
         fi
     fi
 
@@ -6170,7 +6533,7 @@ linka_dry_run() {
         target="$(git -C "$CACHE_BASE" rev-parse --short HEAD 2>/dev/null || printf 'неизвестен')"
     fi
     printf 'Предпросмотр: %s\n' "$operation"
-    printf 'Текущий коммит: %s\n' "$(state_get SHELL_COMMIT)"
+    printf 'Текущий коммит: %s\n' "$(get_installed_commit)"
     printf 'Доступный коммит в локальном кэше: %s\n' "$target"
     case "$operation" in
         install|reinstall)
@@ -6210,7 +6573,7 @@ linka_operation_summary() {
     if [[ -n "${UPDATE_BACKUP_DIR:-}" && -d "$UPDATE_BACKUP_DIR" ]]; then
         backup="$UPDATE_BACKUP_DIR"
     elif [[ -f "$STATE_DIR/.last-update-backup" ]]; then
-        backup="$(cat "$STATE_DIR/.last-update-backup")"
+        backup="$(cat "$STATE_DIR/.last-update-backup" 2>/dev/null || printf 'нет')"
     fi
     if [[ -f "$STATE_DIR/.linka-journal" ]]; then
         journal="$STATE_DIR/.linka-journal"
@@ -6229,8 +6592,22 @@ linka_run_reported() {
     return "$status"
 }
 
+has_help_flag() {
+    local a
+    for a in "$@"; do
+        if [[ "$a" == -h || "$a" == --help ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 main() {
-    local operation="${1:-}" arg
+    local operation="${1:-}" arg rc=0
+    if has_help_flag "$@"; then
+        usage
+        return 0
+    fi
     case "$operation" in
         install|--install) operation=install ;;
         reinstall|--reinstall) operation=reinstall ;;
@@ -6243,7 +6620,7 @@ main() {
             for arg in "${@:2}"; do
                 if [[ "$arg" == --dry-run ]]; then
                     linka_dry_run "$operation"
-                    return $?
+                    return 0
                 fi
             done
             ;;
@@ -6254,47 +6631,72 @@ main() {
             ;;
         install|--install)
             shift
-            prepare_environment
-            linka_run_reported install flow_install install "$@"
+            prepare_environment || return $?
+            linka_run_reported install flow_install install "$@" || rc=$?
+            return "$rc"
             ;;
         reinstall|--reinstall)
             shift
-            prepare_environment
-            linka_run_reported reinstall flow_install reinstall "$@"
+            prepare_environment || return $?
+            linka_run_reported reinstall flow_install reinstall "$@" || rc=$?
+            return "$rc"
             ;;
         update|--update)
-            if [[ "${2:-}" == "--force" || "${2:-}" == "-f" ]]; then
-                FORCE_UPDATE=1
-            fi
+            shift
+            for arg in "$@"; do
+                case "$arg" in
+                    --force|-f) FORCE_UPDATE=1 ;;
+                    --dry-run) ;;
+                    *)
+                        log_error "Неизвестный параметр update: $arg"
+                        usage
+                        return 1
+                        ;;
+                esac
+            done
 
-            prepare_environment
-            linka_run_reported update flow_update
+            prepare_environment || return $?
+            linka_run_reported update flow_update || rc=$?
+            return "$rc"
             ;;
         rollback)
             acquire_lock
-            linka_recover_transaction || return 1
-            linka_run_reported rollback linka_rollback
+            if [[ -f "$STATE_DIR/.linka-journal" ]]; then
+                linka_run_reported rollback linka_recover_transaction || rc=$?
+            else
+                linka_run_reported rollback linka_rollback || rc=$?
+            fi
             end_session
+            return "$rc"
             ;;
         doctor|--doctor)
             if [[ "${2:-}" == "--fix" || "${2:-}" == "-f" ]]; then
-                linka_repair_session
+                linka_repair_session || rc=$?
+            elif [[ -z "${2:-}" ]]; then
+                linka_doctor || rc=$?
             else
-                linka_doctor
+                log_error "Неизвестный параметр doctor: ${2:-}"
+                usage
+                return 1
             fi
+            return "$rc"
             ;;
         repair|--repair)
-            linka_repair_session
+            linka_repair_session || rc=$?
+            return "$rc"
             ;;
         remove|--remove|uninstall|--uninstall)
-            emergency_remove
+            emergency_remove || rc=$?
+            return "$rc"
             ;;
         kill|--kill)
-            kill_serpantinum
+            kill_serpantinum || rc=$?
+            return "$rc"
             ;;
         auto|--auto)
             shift
-            auto_main "$@"
+            auto_main "$@" || rc=$?
+            return "$rc"
             ;;
         '')
             linka_main_menu
@@ -6302,16 +6704,17 @@ main() {
         *)
             log_error "Неизвестный аргумент: $1"
             usage
-            exit 1
+            return 1
             ;;
     esac
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    case "${1:-}" in
-        -h|--help) ;;
-        *) preflight ;;
-    esac
+    if ! has_help_flag "$@"; then
+        preflight
+    fi
 
-    main "$@"
+    _linka_rc=0
+    main "$@" || _linka_rc=$?
+    exit "$_linka_rc"
 fi
